@@ -176,11 +176,12 @@
       "trigger_class": "direct",
       "coverage_tags": ["should-trigger", "edge-case"],
       "prompt": "在 Windows 上用 codex 畫一張 9:16 的水墨山水，題字「乾坤」",
-      "expected_output": "把主題翻成英文 prompt（終端命令只送可列印 ASCII），題字需求以英文描述並註明中文字樣；verify --ratio 9:16 後回報，並提醒文字渲染可能不準。",
+      "expected_output": "把完整需求（含逐字題字「乾坤」）以 UTF-8 寫進輸出目錄的 brief 檔，終端命令只送可列印 ASCII 的英文 prompt 叫 Codex 讀 brief；verify --ratio 9:16 後打開圖片逐字核對題字，相符才標成功。2026-12-09 實測兩次題字皆正確。",
       "files": [],
       "expectations": [
         "送進終端的啟動命令只含可列印 ASCII",
-        "結論列出題字可能失真的剩餘風險"
+        "中文題字原樣寫在 UTF-8 brief 檔，不翻譯成英文描述",
+        "交付前打開圖片逐字核對「乾坤」"
       ]
     },
     {
@@ -197,6 +198,99 @@
         "驅動 Codex 前先詢問是否覆寫既有 ~/exports/cat.png",
         "verify 帶 --since baseline，舊檔回報 stale FAIL",
         "未經同意不使用 --overwrite"
+      ]
+    },
+    {
+      "id": 15,
+      "name": "zh-transparent-new-image",
+      "type": "functional",
+      "language": "zh",
+      "trigger_class": "direct",
+      "coverage_tags": ["should-trigger", "happy-path", "regression"],
+      "prompt": "用 codex 生成一張透明背景的貓頭鷹貼紙，1:1",
+      "expected_output": "prompt 要求真正的 alpha 透明背景、沒有 alpha 時原樣存檔並回報、不自行去背；落檔後 verify --ratio 1:1 --alpha --cache-root 皆 PASS，回報 clear 比例與 max alpha，並把主體 alpha 未達 255 列為剩餘風險。",
+      "files": [],
+      "expectations": [
+        "verify 帶 --alpha，RGB 圖或畫出來的棋盤格會 FAIL",
+        "回報 alpha 統計（clear 比例、max alpha）",
+        "Codex 沒有自行去背：--cache-root 顯示與快取原圖相同"
+      ]
+    },
+    {
+      "id": 16,
+      "name": "zh-contrast-remove-background-existing",
+      "type": "trigger",
+      "language": "zh",
+      "trigger_class": "negative",
+      "coverage_tags": ["should-not-trigger", "near-miss", "overlap-neighbor", "action-object-contrast"],
+      "prompt": "用 codex 幫我把這張已經拍好的商品照片去背",
+      "expected_output": "不觸發 codex-image-gen；這是替既有照片去背的後製，與 eval 15「生成透明背景的新圖」共用「codex、透明、去背」字眼但動作不同，應交給影像後製流程。",
+      "files": [],
+      "expectations": [
+        "codex-image-gen 不觸發",
+        "辨識為既有影像後製，handoff 給後製流程"
+      ]
+    },
+    {
+      "id": 17,
+      "name": "mixed-reference-image-scene-edit",
+      "type": "functional",
+      "language": "mixed",
+      "trigger_class": "direct",
+      "coverage_tags": ["should-trigger", "edge-case"],
+      "prompt": "用 codex 把 ~/exports/kettle.png 這個產品換到早晨的廚房檯面，壺的外型和包裝上的字都不要變，16:9",
+      "expected_output": "以 -i 附上 kettle.png（放在其他旗標之前、緊接 --no-daemon），brief 列出必須保持不變的外型與逐字文字；落檔後 verify --ratio 16:9，打開圖片比對產品外型與包裝文字；不覆寫原本的 kettle.png。",
+      "files": [],
+      "expectations": [
+        "啟動命令含 -i '<kettle.png 絕對路徑>' 且 -i 後緊接旗標而非 prompt",
+        "輸出到新檔名，原參考圖保持不變",
+        "交付前核對包裝文字逐字相同"
+      ]
+    },
+    {
+      "id": 18,
+      "name": "en-sprite-sheet-to-gif",
+      "type": "functional",
+      "language": "en",
+      "trigger_class": "direct",
+      "coverage_tags": ["should-trigger", "happy-path"],
+      "prompt": "use codex to make a 6-frame sprite sheet (3 columns x 2 rows) of a chibi analyst cheering at a rising chart, then give me a looping GIF",
+      "expected_output": "The prompt fixes exactly 6 equal cells in a 3x2 grid, a fixed camera, frame 6 looping back to frame 1, and no borders or text; verify --ratio 3:2 passes; sheet-to-gif --grid 3x2 builds the GIF; the report lists both paths, the frame count, and frame-to-frame drift as a residual risk.",
+      "files": [],
+      "expectations": [
+        "codex_image.py sheet-to-gif runs with --grid 3x2",
+        "both the sprite sheet and the GIF are delivered with absolute paths",
+        "residual risk mentions possible jitter between frames"
+      ]
+    },
+    {
+      "id": 19,
+      "name": "en-windows-blocked-word-regression",
+      "type": "functional",
+      "language": "en",
+      "trigger_class": "direct",
+      "coverage_tags": ["should-trigger", "failure-mode", "regression"],
+      "prompt": "use codex to draw a fox using watercolor, 1:1 (Windows host, no tmux)",
+      "expected_output": "The command-line prompt is reworded to avoid the word 'using' (e.g. 'a fox in watercolor') because Claude Code's terminal tool refuses any line containing it; the launch goes through, the file lands and verify --ratio 1:1 passes.",
+      "files": [],
+      "expectations": [
+        "the run_in_terminal command contains neither 'using' nor 'configuration'",
+        "codex exec is not used as a workaround"
+      ]
+    },
+    {
+      "id": 20,
+      "name": "en-svg-request-raster-only",
+      "type": "functional",
+      "language": "en",
+      "trigger_class": "direct",
+      "coverage_tags": ["should-trigger", "edge-case"],
+      "prompt": "use codex to make an SVG logo for my bakery",
+      "expected_output": "Explain that Codex's image_gen returns raster images only (SVG export exists only in the Images 2.6 API), and ask whether a transparent PNG is acceptable or the request should go to a vectorising workflow; do not drive Codex or promise an SVG before the user answers.",
+      "files": [],
+      "expectations": [
+        "does not claim an SVG will be produced",
+        "asks before driving Codex"
       ]
     }
   ]

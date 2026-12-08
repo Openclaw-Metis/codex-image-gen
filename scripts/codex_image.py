@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """codex-image-gen helper.
 
-Four subcommands cover finding the Codex CLI and the reliable-landing problem
-for images produced by an interactive Codex `image_gen` turn:
+Five subcommands cover finding the Codex CLI, the reliable-landing problem for
+images produced by an interactive Codex `image_gen` turn, and turning a
+generated sprite sheet into a GIF:
 
   find-cli
       Print the Codex CLI to launch: `codex` on PATH first, otherwise (Windows)
@@ -11,9 +12,19 @@ for images produced by an interactive Codex `image_gen` turn:
       Exit 0 = found, 1 = none.
 
   verify  <path> [--ratio W:H] [--tol 0.02] [--since EPOCH]
+          [--alpha [--min-transparent 0.05]] [--cache-root DIR]
       Confirm a file is a decodable raster image and (optionally) within tolerance
       of a target aspect ratio. With --since, a file last modified before that
-      epoch is a stale leftover and FAILs. Exit 0 = PASS, 1 = FAIL.
+      epoch is a stale leftover and FAILs. With --alpha (transparent-background
+      requests), the file must carry a real alpha channel with enough clear
+      pixels; a painted checkerboard or solid backdrop FAILs. With --cache-root,
+      report whether the file is byte-identical to an image in the Codex cache
+      (informational: a miss means Codex cropped, resized or re-encoded it).
+      Exit 0 = PASS, 1 = FAIL.
+
+  sheet-to-gif <sheet> --grid COLSxROWS --out PATH [--ms 250] [--width 512] [--overwrite]
+      Cut an evenly divided sprite sheet into frames (left to right, top to
+      bottom) and save a looping GIF. Frames are flattened to RGB.
 
   locate  [--since EPOCH] [--root DIR] [--copy-to PATH [--overwrite]]
       Find the newest image written by Codex under the generated_images cache
@@ -26,8 +37,9 @@ for images produced by an interactive Codex `image_gen` turn:
       rollout JSONL and decode it to PATH. Use only when no file landed in the
       cache or the requested output path.
 
---copy-to and --out are no-clobber: an existing file is left alone and the
-command FAILs unless --overwrite is passed (only after the user approved it).
+--copy-to, --out and sheet-to-gif's --out are no-clobber: an existing file is
+left alone and the command FAILs unless --overwrite is passed (only after the
+user approved it). --alpha and sheet-to-gif need Pillow.
 All paths default to this machine's Codex layout but are overridable so the skill
 stays portable across hosts.
 """
@@ -52,6 +64,10 @@ B64_RUN = re.compile(rb"[A-Za-z0-9+/]{20000,}={0,2}")
 # The MSIX install folder embeds the app version, so it is resolved at run time.
 DESKTOP_APP_PACKAGE = "OpenAI.Codex"
 DESKTOP_APP_CLI = Path("app") / "resources" / "codex.exe"
+# image_gen leaves alpha 1-2 noise at some corners; at or below this counts as clear.
+ALPHA_CLEAR = 8
+# Alpha at or above this reads as solid; image_gen subjects peak at 254, rarely 255.
+ALPHA_SOLID = 240
 
 
 def _desktop_app_cli() -> Path | None:
@@ -139,14 +155,58 @@ def cmd_verify(args) -> int:
         return 1
     ratio = w / h
     line = f"{path}: {w}x{h}  ratio={ratio:.4f}  size={path.stat().st_size}B"
+    ok = True
     if args.ratio:
         tw, th = (int(x) for x in args.ratio.split(":"))
         target = tw / th
         ok = abs(ratio - target) <= args.tol
         print(f"{line}  target {args.ratio}={target:.4f}  {'PASS' if ok else 'FAIL (out of tolerance)'}")
-        return 0 if ok else 1
-    print(f"{line}  PASS")
-    return 0
+    else:
+        print(f"{line}  PASS")
+    if args.alpha:
+        alpha_ok, alpha_line = _alpha_check(path, args.min_transparent)
+        print(alpha_line)
+        ok = ok and alpha_ok
+    if args.cache_root:
+        print(_cache_match_line(path, Path(args.cache_root), args.since or 0.0))
+    return 0 if ok else 1
+
+
+def _alpha_check(path: Path, min_transparent: float) -> tuple[bool, str]:
+    """Check that a transparent-background request produced real alpha, not a painted backdrop."""
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        return False, "alpha: FAIL (--alpha needs Pillow; install it or inspect the alpha channel another way)"
+    with Image.open(path) as im:
+        if "A" not in im.getbands() and "transparency" not in im.info:
+            return False, (f"alpha: FAIL (mode {im.mode} has no alpha channel; a painted checkerboard "
+                           "or solid backdrop is not transparency)")
+        hist = im.convert("RGBA").getchannel("A").histogram()
+    total = sum(hist)
+    clear = sum(hist[:ALPHA_CLEAR + 1]) / total
+    solid = sum(hist[ALPHA_SOLID:]) / total
+    partial = 1 - clear - solid
+    max_alpha = max(i for i, n in enumerate(hist) if n)
+    ok = clear >= min_transparent
+    status = "PASS" if ok else f"FAIL (clear pixels below {min_transparent:.0%})"
+    note = f"  note: max alpha {max_alpha}, subject is not fully opaque" if max_alpha < 255 else ""
+    return ok, f"alpha: clear={clear:.1%} partial={partial:.1%} solid={solid:.1%} max={max_alpha}  {status}{note}"
+
+
+def _cache_match_line(path: Path, root: Path, since: float) -> str:
+    """Say whether path is a byte-identical copy of a cached image_gen output."""
+    if not root.exists():
+        return f"cache: root not found: {root}"
+    size = path.stat().st_size
+    data = None
+    for cand in _candidate_images(root, since):
+        if cand.stat().st_size != size or cand.resolve() == path.resolve():
+            continue
+        data = data if data is not None else path.read_bytes()
+        if cand.read_bytes() == data:
+            return f"cache: identical to {cand} (saved as generated)"
+    return "cache: no identical file since baseline (Codex cropped, resized or re-encoded it)"
 
 
 def _candidate_images(root: Path, since: float):
@@ -204,6 +264,40 @@ def cmd_recover(args) -> int:
     return 0
 
 
+def cmd_sheet_to_gif(args) -> int:
+    grid = re.fullmatch(r"(\d+)x(\d+)", args.grid.lower())
+    if not grid or int(grid[1]) * int(grid[2]) < 2:
+        print(f"FAIL: --grid must be COLSxROWS with at least 2 frames, got {args.grid!r}")
+        return 1
+    cols, rows = int(grid[1]), int(grid[2])
+    out = Path(args.out)
+    if _refuse_clobber(out, args.overwrite):
+        return 1
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        print("FAIL: sheet-to-gif needs Pillow")
+        return 1
+    try:
+        sheet = Image.open(args.sheet).convert("RGB")
+    except Exception as e:  # noqa: BLE001
+        print(f"FAIL: could not open sprite sheet: {e}")
+        return 1
+    cw, ch = sheet.width // cols, sheet.height // rows
+    if cw < 16 or ch < 16:
+        print(f"FAIL: cells of {cw}x{ch} px are too small for a {args.grid} grid on {sheet.width}x{sheet.height}")
+        return 1
+    frames = [sheet.crop((c * cw, r * ch, (c + 1) * cw, (r + 1) * ch)) for r in range(rows) for c in range(cols)]
+    if args.width and args.width < cw:
+        size = (args.width, round(ch * args.width / cw))
+        frames = [f.resize(size, Image.LANCZOS) for f in frames]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(out, save_all=True, append_images=frames[1:], duration=args.ms, loop=0)
+    fw, fh = frames[0].size
+    print(f"{out}: {len(frames)} frames  {fw}x{fh}  {args.ms}ms/frame  PASS")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="codex-image-gen helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -216,6 +310,10 @@ def main() -> int:
     v.add_argument("--ratio", help="target aspect ratio, e.g. 9:16")
     v.add_argument("--tol", type=float, default=0.02, help="ratio tolerance (default 0.02)")
     v.add_argument("--since", type=float, help="epoch baseline; FAIL if the file is older")
+    v.add_argument("--alpha", action="store_true", help="require a real alpha channel (transparent-background requests)")
+    v.add_argument("--min-transparent", type=float, default=0.05,
+                   help="with --alpha: minimum share of clear pixels (default 0.05)")
+    v.add_argument("--cache-root", help="report whether the file is identical to a cached image (informational)")
     v.set_defaults(func=cmd_verify)
 
     l = sub.add_parser("locate", help="find newest Codex-generated image in the cache")
@@ -230,6 +328,15 @@ def main() -> int:
     r.add_argument("--overwrite", action="store_true", help="replace an existing --out file (user-approved)")
     r.add_argument("--sessions", default=str(DEFAULT_SESSIONS))
     r.set_defaults(func=cmd_recover)
+
+    g = sub.add_parser("sheet-to-gif", help="cut a sprite sheet into frames and save a looping GIF")
+    g.add_argument("sheet")
+    g.add_argument("--grid", required=True, help="COLSxROWS, frames read left to right, top to bottom")
+    g.add_argument("--out", required=True, help="output GIF path (no-clobber)")
+    g.add_argument("--ms", type=int, default=250, help="frame duration in ms (default 250)")
+    g.add_argument("--width", type=int, default=512, help="downscale frames wider than this (default 512)")
+    g.add_argument("--overwrite", action="store_true", help="replace an existing --out file (user-approved)")
+    g.set_defaults(func=cmd_sheet_to_gif)
 
     args = ap.parse_args()
     return args.func(args)

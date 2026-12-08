@@ -1,4 +1,4 @@
-"""Regression tests for codex_image.py (stdlib only).
+"""Regression tests for codex_image.py (stdlib; alpha and GIF cases need Pillow and skip without it).
 
 Run: python scripts/test_codex_image.py
 """
@@ -21,6 +21,11 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("codex_image", HERE / "codex_image.py")
 codex_image = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(codex_image)
+
+try:
+    from PIL import Image
+except ImportError:  # the Pillow cases below skip
+    Image = None
 
 
 def run_cli(*argv: str) -> tuple[int, str, str]:
@@ -128,6 +133,109 @@ class LocateRecoverTests(unittest.TestCase):
         code, _, _ = run_cli("locate", "--root", str(cache), "--copy-to", str(dst), "--overwrite")
         self.assertEqual(code, 0)
         self.assertEqual(dst.read_bytes(), b"new")
+
+
+@unittest.skipUnless(Image, "Pillow not installed")
+class AlphaAndCacheTests(unittest.TestCase):
+    """Regressions from the 2026-12-09 transparent-background and silent-resize runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cutout(self, name, max_alpha=254):
+        # Mirrors image_gen output: clear surround, subject peaking at alpha 254.
+        im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+        im.paste(Image.new("RGBA", (100, 100), (200, 120, 60, max_alpha)), (50, 50))
+        path = self.root / name
+        im.save(path)
+        return path
+
+    def test_real_alpha_passes_and_flags_subject_below_255(self):
+        code, out, _ = run_cli("verify", str(self._cutout("cut.png")), "--ratio", "1:1", "--alpha")
+        self.assertEqual(code, 0)
+        self.assertIn("clear=75.0%", out)
+        self.assertIn("max alpha 254", out)
+
+    def test_rgb_image_fails_alpha_even_when_ratio_passes(self):
+        path = self.root / "flat.png"
+        Image.new("RGB", (200, 200), "white").save(path)
+        code, out, _ = run_cli("verify", str(path), "--ratio", "1:1", "--alpha")
+        self.assertEqual(code, 1)
+        self.assertIn("no alpha channel", out)
+
+    def test_opaque_rgba_painted_checkerboard_fails(self):
+        path = self.root / "checker.png"
+        im = Image.new("RGBA", (64, 64), (255, 255, 255, 255))
+        for x in range(0, 64, 8):
+            for y in range(0, 64, 8):
+                if (x + y) // 8 % 2:
+                    im.paste((204, 204, 204, 255), (x, y, x + 8, y + 8))
+        im.save(path)
+        code, out, _ = run_cli("verify", str(path), "--alpha")
+        self.assertEqual(code, 1)
+        self.assertIn("clear pixels below", out)
+
+    def test_cache_root_tells_saved_as_generated_from_post_processed(self):
+        cache = self.root / "generated_images" / "thread"
+        cache.mkdir(parents=True)
+        raw = self._cutout("generated_images/thread/exec-1.png")
+        same = self.root / "same.png"
+        same.write_bytes(raw.read_bytes())
+        code, out, _ = run_cli("verify", str(same), "--cache-root", str(self.root / "generated_images"))
+        self.assertEqual(code, 0)
+        self.assertIn("identical to", out)
+        cropped = self.root / "cropped.png"
+        Image.open(raw).crop((0, 0, 198, 198)).save(cropped)
+        code, out, _ = run_cli("verify", str(cropped), "--cache-root", str(self.root / "generated_images"))
+        self.assertEqual(code, 0, "a cache miss is informational, not a FAIL")
+        self.assertIn("no identical file", out)
+
+
+@unittest.skipUnless(Image, "Pillow not installed")
+class SheetToGifTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # 3x2 sheet at image_gen's native 1536x1024; each cell a distinct shade.
+        self.sheet = self.root / "sheet.png"
+        im = Image.new("RGB", (1536, 1024))
+        for i in range(6):
+            c, r = i % 3, i // 3
+            im.paste((i * 40, 0, 0), (c * 512, r * 512, (c + 1) * 512, (r + 1) * 512))
+        im.save(self.sheet)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cuts_frames_in_reading_order_and_loops(self):
+        gif = self.root / "anim.gif"
+        code, out, _ = run_cli("sheet-to-gif", str(self.sheet), "--grid", "3x2", "--out", str(gif), "--width", "256")
+        self.assertEqual(code, 0)
+        self.assertIn("6 frames", out)
+        with Image.open(gif) as im:
+            self.assertEqual(im.n_frames, 6)
+            self.assertEqual(im.size, (256, 256))
+            self.assertEqual(im.info.get("loop"), 0)
+            reds = []
+            for n in range(im.n_frames):
+                im.seek(n)
+                reds.append(im.convert("RGB").getpixel((128, 128))[0])
+        self.assertEqual(reds, sorted(reds), "frames must follow left-to-right, top-to-bottom order")
+
+    def test_rejects_bad_grid_and_existing_output(self):
+        gif = self.root / "anim.gif"
+        code, out, _ = run_cli("sheet-to-gif", str(self.sheet), "--grid", "1x1", "--out", str(gif))
+        self.assertEqual(code, 1)
+        self.assertFalse(gif.exists())
+        gif.write_bytes(b"keep")
+        code, out, _ = run_cli("sheet-to-gif", str(self.sheet), "--grid", "3x2", "--out", str(gif))
+        self.assertEqual(code, 1)
+        self.assertIn("--overwrite", out)
+        self.assertEqual(gif.read_bytes(), b"keep")
 
 
 class FindCliTests(unittest.TestCase):
